@@ -1,0 +1,2 @@
+control_mode: position
+control_config: config/cartesian_control/panda_flange.yaml

@@ -1,0 +1,23 @@
+# Verified via the device's broadcast on 2026-12-21. Device IP is not modified.
+device:
+  model: W01
+  side: right
+  serial: WAVE01B1R-001508
+  ip: 192.168.10.20
+model_revision: 8007f8aba499373bf6cae0e5c2d8fd10148cae36
+dynamics_file: ../../assets/wave_w01_right/dynamics.yaml
+mount:
+  # User confirmed aligned locating holes on 2026-12-22; no pin was installed.
+  # Maps coordinates from URDF right_hand_flange into Panda flange F.
+  # Model -X locating hole maps to Panda +Y: Rz(-pi/2), zero translation.
+  # 16 COLUMN-MAJOR values, translation in metres.
+  confirmed: true
+  flange_T_model: [0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+  evidence: >-
+    2026-12-22: user confirmed original factory flange direct installation and
+    that the Wave and Panda locating holes are aligned, although no locating
+    pin is installed. Pinned Wave flange_B.STL places the locating hole on -X;
+    official franka_ros 0.9.0 link7.dae places it on Panda flange +Y after its
+    scene transform and joint8 offset. Mating faces give zero translation;
+    model +Z and Panda flange +Z point into the hand. See
+    scripts/VALIDATION_franka_wave.md for sources and installation photos review.

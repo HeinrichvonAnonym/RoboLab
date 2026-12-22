@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package wave;
+
+// Same-host command. Names match the Sharpa SDK and all positions are radians.
+message JointTarget {
+  string side = 1; // "left" or "right"
+  uint64 frame_received_monotonic_ns = 2;
+  bool tracking_valid = 3;
+  map<string, float> position_rad = 4;
+}
+
+// Same-host feedback. monotonic_ns refers to receipt of actual device feedback,
+// not to republishing a cached sample. A new connection has a new hold_session.
+message HandState {
+  string side = 1;
+  string serial = 2;
+  string model = 3;
+  uint64 hold_session = 4;
+  uint64 monotonic_ns = 5;
+  bool holding = 6;
+  bool dry_run = 7;
+  repeated double position_rad = 8; // SDK order
+  repeated double held_position_rad = 9;
+  string detail = 10;
+}
+
+// A rigid-body snapshot for one fixed hand posture. No updates inside FCI control.
+message ToolPayload {
+  string side = 1;
+  string serial = 2;
+  string model = 3;
+  uint64 hold_session = 4;
+  uint64 monotonic_ns = 5;
+  bool ready = 6;
+  bool dry_run = 7;
+  double mass_kg = 8;
+  repeated double flange_com_m = 9; // length 3, expressed in Panda flange frame
+  repeated double inertia_kg_m2 = 10; // length 9, column-major, about COM in flange axes
+  repeated double flange_T_model = 11; // length 16, column-major
+  repeated double held_position_rad = 12; // SDK order, exactly 22 for W01
+  string model_revision = 13;
+  bool mount_confirmed = 14;
+}

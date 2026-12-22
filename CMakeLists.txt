@@ -25,8 +25,9 @@ option(ROBOLAB_BUILD_WEBRTC "Enable the explicitly prepared Google WebRTC depend
 set(ROBOLAB_CUDA_ROOT "/usr/local/cuda-11.8" CACHE PATH "CUDA toolkit root")
 
 option(ROBOLAB_BUILD_GRIPPER_TESTS "Build hardware-free gripper worker checks" OFF)
+option(ROBOLAB_BUILD_FRANKA_WAVE_TESTS "Build hardware-free Panda/Wave pipeline checks" OFF)
 option(ROBOLAB_BUILD_KINECT_TESTS "Build hardware-free Kinect sampling checks" OFF)
-if(ROBOLAB_BUILD_GRIPPER_TESTS OR ROBOLAB_BUILD_KINECT_TESTS OR ROBOLAB_BUILD_INTEGRATION_TESTS OR ROBOLAB_BUILD_RGBD_TESTS OR ROBOLAB_BUILD_WEBRTC)
+if(ROBOLAB_BUILD_FRANKA_WAVE_TESTS OR ROBOLAB_BUILD_GRIPPER_TESTS OR ROBOLAB_BUILD_KINECT_TESTS OR ROBOLAB_BUILD_INTEGRATION_TESTS OR ROBOLAB_BUILD_RGBD_TESTS OR ROBOLAB_BUILD_WEBRTC)
   enable_testing()
 endif()
 
@@ -102,9 +103,16 @@ elseif(ROBOLAB_PREFER_SYSTEM_PROTOC)
   endif()
 endif()
 
-find_package(Protobuf CONFIG QUIET)
-if(NOT Protobuf_FOUND)
-  find_package(Protobuf REQUIRED)
+if(ROBOLAB_PREFER_SYSTEM_PROTOC AND NOT ROBOLAB_PROTOC_EXECUTABLE)
+  # Match /usr/bin/protoc with distro headers/libraries. Conda's config-mode
+  # package can otherwise win and does not always define protobuf_generate_cpp.
+  find_package(Protobuf REQUIRED MODULE)
+else()
+  set(protobuf_MODULE_COMPATIBLE TRUE)
+  find_package(Protobuf CONFIG QUIET)
+  if(NOT Protobuf_FOUND)
+    find_package(Protobuf REQUIRED MODULE)
+  endif()
 endif()
 
 file(
@@ -283,6 +291,10 @@ endif()
 
 add_subdirectory(src)
 add_subdirectory(apps)
+
+if(ROBOLAB_BUILD_FRANKA_WAVE_TESTS)
+  include(tests/franka_wave_tests.cmake)
+endif()
 
 if(ROBOLAB_BUILD_INTEGRATION_TESTS)
   add_subdirectory(tests)

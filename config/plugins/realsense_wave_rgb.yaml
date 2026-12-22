@@ -1,0 +1,9 @@
+width: 640
+height: 480
+fps: 15
+enable_rgb: true
+enable_depth: false
+enable_ir: false
+publish_rgbd: false
+topic:
+  rgb: realsense/rgb

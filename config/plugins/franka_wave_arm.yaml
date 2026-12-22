@@ -1,0 +1,20 @@
+robot_ip: 172.16.0.50
+control_mode: position
+cmd_topic: franka/command
+state_topic: franka/state
+trigger_topic: trigger
+state_machine_topic: franka/state_machine
+startup_behavior: hold_current
+guarded_commands: true
+automatic_error_recovery: false
+enable_gripper: false
+cmd_filter_alpha: 0.02
+torque_limits: [60, 60, 60, 60, 12, 12, 12]
+dynamic:
+  kp: [120, 120, 120, 120, 120, 150, 60]
+  kd: [20, 20, 20, 20, 20, 20, 20]
+wave_payload:
+  profile: ../tools/wave_w01_right.yaml
+  state_topic: wave/right/state
+  payload_topic: wave/right/tool_payload
+  timeout_ms: 300

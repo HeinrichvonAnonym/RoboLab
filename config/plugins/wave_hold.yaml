@@ -1,0 +1,8 @@
+mode: hold_current
+dry_run: false
+payload_config: ../tools/wave_w01_right.yaml
+topic_prefix: wave
+timeout_ms: 300
+resume_frames: 3
+# More than 5 degrees of tracking error for 3 distinct feedback samples faults.
+hold_error_rad: 0.0872664626

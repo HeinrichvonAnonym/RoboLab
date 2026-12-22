@@ -89,8 +89,8 @@ void MessageSystem::initialize() {
 }
 
 void MessageSystem::close() {
-  impl_->publishers.clear();
   impl_->subscribers.clear();
+  impl_->publishers.clear();
 
   if (impl_->session_open) {
     z_drop(z_move(impl_->session));

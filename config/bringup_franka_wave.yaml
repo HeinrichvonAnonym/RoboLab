@@ -1,0 +1,14 @@
+# Foreground interactive terminal; launch with ./start_franka_wave.sh.
+plugins:
+  - name: franka_plugin
+    config: config/plugins/franka_wave_arm.yaml
+    lib: ./build/plugins/libfranka_plugin.so
+  - name: wave_plugin
+    config: config/plugins/wave_hold.yaml
+    lib: ./build/plugins/libwave_plugin.so
+  - name: cartesian_control_plugin
+    config: config/plugins/franka_wave_cartesian.yaml
+    lib: ./build/plugins/libcartesian_control_plugin.so
+  - name: keyboard_plugin
+    config: config/plugins/franka_wave_keyboard.yaml
+    lib: ./build/plugins/libkeyboard_plugin.so

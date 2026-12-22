@@ -26,6 +26,8 @@ endif()
 # default build. Check arm and gripper separately: libfranka's network error
 # text otherwise calls both failures an FCI failure.
 if(TARGET Franka::Franka)
+  add_executable(franka_wave_check EXCLUDE_FROM_ALL franka_wave_check.cpp)
+  target_link_libraries(franka_wave_check PRIVATE Franka::Franka robo_lab_cartesian_control robo_lab_wave_support)
   add_executable(franka_connection_check EXCLUDE_FROM_ALL franka_connection_check.cpp)
   target_link_libraries(franka_connection_check PRIVATE Franka::Franka)
   target_compile_features(franka_connection_check PRIVATE cxx_std_17)

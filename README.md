@@ -175,3 +175,12 @@ See [setup, offline verification, dedicated bringup and hardware acceptance](scr
 ## License / third party
 
 Vendored libraries under `third_party/` keep their respective licenses. See each upstream project for details.
+
+For D435i hand tracking and single-hand Sharpa Wave teleoperation, see the
+[build, dry-run and hardware instructions](README_cn.md#d435i-手势控制-sharpa-wave).
+
+For Panda + W01 right-hand posture holding and Cartesian keyboard commissioning,
+use `./start_franka_wave.sh`. See the [bringup guide](scripts/README_franka_wave.md),
+[RT kernel setup](scripts/README_franka_realtime.md) and
+[validation record](scripts/VALIDATION_franka_wave.md). The dedicated pipeline
+requires a confirmed flange mounting transform and an empty Desk end effector.

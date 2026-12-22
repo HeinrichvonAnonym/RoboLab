@@ -19,3 +19,6 @@
 [submodule "third_party/webrtc/src"]
 	path = third_party/webrtc/src
 	url = https://webrtc.googlesource.com/src.git
+[submodule "third_party/sharpa-wave-sdk"]
+	path = third_party/sharpa-wave-sdk
+	url = https://github.com/sharpa-robotics/sharpa-wave-sdk.git

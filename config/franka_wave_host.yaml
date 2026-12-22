@@ -1,0 +1,4 @@
+franka_interface: eno1
+franka_host_ip: 172.16.0.150
+wave_interface: enxb89de507d2f8
+wave_host_cidr: 192.168.10.240/24

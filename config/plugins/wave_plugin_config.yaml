@@ -1,0 +1,43 @@
+side: right
+dry_run: true
+dry_run_model: W01
+serial: ""
+timeout_ms: 300
+resume_frames: 3
+max_speed_deg_s: 80
+min_handedness_score: 0.75
+swap_handedness: false  # verified with unmirrored right-hand images and the pinned Tasks model
+smoothing_alpha: 0.45
+# Approximate human angles with the fingers together (degrees, before gain).
+splay_reference_deg:
+  Thumb CMC Abduction/Adduction: 12
+  Index MCP Abduction/Adduction: 2
+  Middle MCP Abduction/Adduction: -7
+  Ring MCP Abduction/Adduction: -13
+  Pinky MCP Abduction/Adduction: -26
+# SDK order. Each row: [name, lower deg, upper deg, neutral deg, human-to-Wave gain].
+# Flexion travel stays within the W01 URDF limits and the local recorded gesture range.
+# Zero gain fixes an axis at neutral.
+joints:
+  - ["Thumb CMC Flexion/Extension", 0, 70, 0, 0.7]
+  - ["Thumb CMC Abduction/Adduction", -15, 15, 0, 1.4]
+  - ["Thumb MCP Flexion/Extension", 0, 55, 0, 0.9]
+  - ["Thumb MCP Abduction/Adduction", 0, 10, 0, 0]
+  - ["Thumb DIP Flexion/Extension", 0, 60, 0, 0.9]
+  - ["Index MCP Flexion/Extension", 0, 60, 0, 0.95]
+  - ["Index MCP Abduction/Adduction", -20, 20, 0, -1.75]
+  - ["Index PIP Flexion/Extension", 0, 80, 0, 0.95]
+  - ["Index DIP Flexion/Extension", 0, 65, 0, 0.95]
+  - ["Middle MCP Flexion/Extension", 0, 60, 0, 0.95]
+  - ["Middle MCP Abduction/Adduction", -20, 20, 0, -1.75]
+  - ["Middle PIP Flexion/Extension", 0, 80, 0, 0.95]
+  - ["Middle DIP Flexion/Extension", 0, 65, 0, 0.95]
+  - ["Ring MCP Flexion/Extension", 0, 60, 0, 0.95]
+  - ["Ring MCP Abduction/Adduction", -20, 20, 0, -1.75]
+  - ["Ring PIP Flexion/Extension", 0, 80, 0, 0.95]
+  - ["Ring DIP Flexion/Extension", 0, 65, 0, 0.95]
+  - ["Pinky CMC Flexion/Extension", 0, 10, 0, 0]
+  - ["Pinky MCP Flexion/Extension", 0, 60, 0, 0.95]
+  - ["Pinky MCP Abduction/Adduction", -20, 20, 0, -1.75]
+  - ["Pinky PIP Flexion/Extension", 0, 80, 0, 0.95]
+  - ["Pinky DIP Flexion/Extension", 0, 65, 0, 0.95]

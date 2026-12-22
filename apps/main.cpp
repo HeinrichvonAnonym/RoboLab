@@ -32,5 +32,5 @@ int main(int argc, char** argv) {
   std::cout << "main: plugins initialized; press Ctrl-C (or send SIGTERM) to stop.\n";
   framework.run_until_signal();
   std::cout << "main: shutdown complete\n";
-  return 0;
+  return framework.failed() ? 1 : 0;
 }

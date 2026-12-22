@@ -58,6 +58,8 @@ message RobotCommand {
   string note = 4;
   repeated JointCommand joints = 5;
   float sys_time = 6;
+  uint64 control_epoch = 7; // Required by the opt-in guarded Cartesian pipeline.
+  uint64 monotonic_ns = 8;  // Same-host command creation time.
 }
 
 message RobotObservation{
@@ -77,6 +79,17 @@ message RobotObservation{
   Pose pose_ee = 8;
   Pose pose_ee_d = 9;
 
+  string control_state = 10;
+  uint64 control_epoch = 11;
+  uint64 monotonic_ns = 12; // Time of this measured sample, not publish time.
+  Pose pose_flange = 13;
+  double load_mass_kg = 14;
+  repeated double load_com_m = 15; // F_x_Cload, in flange coordinates.
+  repeated double load_inertia_kg_m2 = 16; // I_load, COM inertia, column-major.
+  uint64 wave_hold_session = 17;
+  bool wave_load_verified = 18;
+  double end_effector_mass_kg = 19;
+
 }
 
 message StampedPose{
@@ -95,4 +108,5 @@ message CartesianDPoseCmd{
   float droll = 4;
   float dpitch = 5;
   float dyaw = 6;
+  uint64 monotonic_ns = 7; // Same-host key press time; legacy producers may omit it.
 }

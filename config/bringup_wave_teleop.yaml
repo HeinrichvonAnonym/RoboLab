@@ -1,0 +1,7 @@
+plugins:
+  - name: realsense_plugin
+    config: config/plugins/realsense_wave_rgb.yaml
+    lib: ./build/plugins/librealsense_plugin.so
+  - name: wave_plugin
+    config: config/plugins/wave_plugin_config.yaml
+    lib: ./build/plugins/libwave_plugin.so

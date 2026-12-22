@@ -1,13 +1,16 @@
 #include "plugins/cartesian_control_plugin.h"
 
 #include <chrono>
+#include <cmath>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 #include <Eigen/Geometry>
 #include <yaml-cpp/yaml.h>
 
 #include "franka.pb.h"
+#include "plugins/wave_payload.h"
 
 namespace robo_lab {
 
@@ -70,6 +73,14 @@ bool CartesianControlPlugin::load_config(const std::string& config_path) {
     if (ctrl_root["pose_topic"])   pose_topic_   = ctrl_root["pose_topic"].as<std::string>();
     if (ctrl_root["dpose_topic"])  dpose_topic_  = ctrl_root["dpose_topic"].as<std::string>();
     if (ctrl_root["cmd_topic"])    cmd_topic_    = ctrl_root["cmd_topic"].as<std::string>();
+    guarded_ = ctrl_root["guarded_commands"].as<bool>(false);
+    log_key_events_ = ctrl_root["log_key_events"].as<bool>(false);
+    const int timeout = ctrl_root["state_timeout_ms"].as<int>(300);
+    max_linear_step_ = ctrl_root["max_linear_step"].as<double>(0.001);
+    max_angular_step_ = ctrl_root["max_angular_step"].as<double>(0.02);
+    if (timeout <= 0 || !std::isfinite(max_linear_step_) || !std::isfinite(max_angular_step_) ||
+        max_linear_step_ <= 0 || max_angular_step_ <= 0) return false;
+    state_timeout_ns_ = uint64_t(timeout)*1000000;
 
     if (ctrl_root["dh_params"] && ctrl_root["dh_params"].IsSequence()) {
         std::vector<std::array<double, 4>> dh_params;
@@ -158,13 +169,23 @@ bool CartesianControlPlugin::initialize(const std::string& config_path) {
     return true;
 }
 
+CartesianControlPlugin::~CartesianControlPlugin() {
+    stop_ = true;
+    if (message_system_) message_system_->close();
+}
+
 void CartesianControlPlugin::state_callback(const std::string& /*key*/,
                                             const std::string& payload) {
     franka::RobotObservation obs;
-    if (!obs.ParseFromString(payload)) {
+    if (stop_) return;
+    if (!obs.ParseFromString(payload) || (obs.joints_size()!=7 && obs.joints_size()!=8)) {
         std::cerr << "cartesian_control_plugin: failed to parse RobotObservation\n";
         return;
     }
+    for (const auto& j : obs.joints())
+        if (!std::isfinite(j.position()) || !std::isfinite(j.velocity()) || !std::isfinite(j.effort())) return;
+    const uint64_t now = monotonic_ns();
+    if (guarded_ && (!obs.control_epoch() || !fresh_sample(obs.monotonic_ns(),now,state_timeout_ns_))) return;
 
     JointState state;
     state.position.resize(obs.joints_size());
@@ -179,11 +200,18 @@ void CartesianControlPlugin::state_callback(const std::string& /*key*/,
 
     {
         std::lock_guard<std::mutex> lk(controller_mutex_);
+        if (guarded_ && (obs.control_epoch()<epoch_ || obs.monotonic_ns()<=state_stamp_)) return;
+        const bool next_active = !guarded_ || obs.control_state()=="inference";
+        const bool rebase = guarded_ && (obs.control_epoch()!=epoch_ || !active_ || !next_active ||
+                                         !fresh_sample(state_stamp_,now,state_timeout_ns_));
+        if (rebase) active_since_ = obs.monotonic_ns();
+        active_ = next_active;
+        epoch_ = obs.control_epoch();
+        state_stamp_ = guarded_ ? obs.monotonic_ns() : now;
         q_current_ = state.position;
         have_current_state_ = !q_current_.empty();
-        if (have_current_state_ && !controller_->is_seeded()) {
+        if (have_current_state_ && (rebase || !controller_->is_seeded())) {
             controller_->seed_target(q_current_);
-            std::cout << "cartesian_control_plugin: seeded q_target from first observation\n";
         }
     }
 
@@ -196,6 +224,7 @@ void CartesianControlPlugin::state_callback(const std::string& /*key*/,
 void CartesianControlPlugin::dpose_callback(const std::string& /*key*/,
                                             const std::string& payload) {
     franka::CartesianDPoseCmd dpose;
+    if (stop_) return;
     if (!dpose.ParseFromString(payload)) {
         std::cerr << "cartesian_control_plugin: failed to parse CartesianDPoseCmd\n";
         return;
@@ -209,6 +238,20 @@ void CartesianControlPlugin::dpose_callback(const std::string& /*key*/,
         static_cast<double>(dpose.dpitch()),
         static_cast<double>(dpose.dyaw()),
     };
+    const auto report = [&](const char* outcome,const char* reason) {
+        if (!log_key_events_) return;
+        std::ostringstream line;
+        line << "cartesian_input: " << outcome << " stamp=" << dpose.monotonic_ns()
+             << " reason=" << reason << " delta=[";
+        for (size_t i=0;i<dx.size();++i) line << (i ? "," : "") << dx[i];
+        line << "]\n";
+        std::cout << line.str();
+    };
+    for (double v : dx) if (!std::isfinite(v)) { report("rejected","nonfinite"); return; }
+    if (guarded_ && (std::hypot(dx[0],dx[1],dx[2])>max_linear_step_+1e-8 ||
+                     std::hypot(dx[3],dx[4],dx[5])>max_angular_step_+1e-8)) {
+        report("rejected","step_limit"); return;
+    }
 
     // Skip zero-deltas (warmup pings from the keyboard plugin etc.).
     bool all_zero = true;
@@ -222,18 +265,30 @@ void CartesianControlPlugin::dpose_callback(const std::string& /*key*/,
     std::vector<double> q_target_new;
     {
         std::lock_guard<std::mutex> lk(controller_mutex_);
+        const uint64_t now = monotonic_ns();
+        if (guarded_) {
+            if (!active_) { report("rejected","not_enabled"); return; }
+            if (!fresh_sample(state_stamp_,now,state_timeout_ns_)) { report("rejected","state_stale"); return; }
+            if (!fresh_sample(dpose.monotonic_ns(),now,state_timeout_ns_) || dpose.monotonic_ns()<active_since_) {
+                report("rejected","key_stale"); return;
+            }
+            if (dpose.monotonic_ns()<=last_dpose_stamp_) { report("rejected","duplicate"); return; }
+        }
         if (!controller_->is_seeded()) {
+            report("rejected","not_seeded");
             std::cerr << "cartesian_control_plugin: dropping dpose -- "
                          "q_target not yet seeded (waiting for first state)\n";
             return;
         }
         if (!controller_->apply_dpose(dx, &q_target_new)) {
+            report("rejected","solve_failed");
             std::cerr << "cartesian_control_plugin: apply_dpose failed\n";
             return;
         }
+        last_dpose_stamp_=dpose.monotonic_ns();
+        const bool sent=publish_joint_command(q_target_new,epoch_,guarded_ ? dpose.monotonic_ns() : now);
+        report(sent ? "accepted" : "rejected",sent ? "target_generated" : "publish_failed");
     }
-
-    publish_joint_command(q_target_new);
 }
 
 bool CartesianControlPlugin::publish_link_transforms(
@@ -255,16 +310,19 @@ bool CartesianControlPlugin::publish_link_transforms(
     if (!msg.SerializeToString(&payload)) {
         return false;
     }
-    return message_system_->publish(pose_topic_, payload);
+    std::lock_guard<std::mutex> lock(publish_mutex_);
+    return !stop_ && message_system_->publish(pose_topic_, payload);
 }
 
 bool CartesianControlPlugin::publish_joint_command(
-    const std::vector<double>& q_target) {
+    const std::vector<double>& q_target, uint64_t epoch, uint64_t stamp) {
     franka::RobotCommand cmd;
     cmd.set_type(franka::RobotCommand::TYPE_JOINT_TARGET);
     cmd.set_sequence(cmd_sequence_.fetch_add(1));
     cmd.set_mode("position");
     cmd.set_note("cartesian_control");
+    cmd.set_control_epoch(epoch);
+    cmd.set_monotonic_ns(stamp);
     const float t_s =
         static_cast<float>(std::chrono::duration<double>(
                                std::chrono::system_clock::now().time_since_epoch())
@@ -281,24 +339,22 @@ bool CartesianControlPlugin::publish_joint_command(
     if (!cmd.SerializeToString(&payload)) {
         return false;
     }
-    return message_system_->publish(cmd_topic_, payload);
+    std::lock_guard<std::mutex> lock(publish_mutex_);
+    return !stop_ && message_system_->publish(cmd_topic_, payload);
 }
 
 void CartesianControlPlugin::run() {
-    stop_ = false;
     std::cout << "cartesian_control_plugin: run loop started\n";
     while (!stop_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+    if (message_system_) message_system_->close();
     std::cout << "cartesian_control_plugin: run loop exited\n";
 }
 
 void CartesianControlPlugin::stop() {
     if (stop_.exchange(true)) {
         return;
-    }
-    if (message_system_) {
-        message_system_->close();
     }
 }
 

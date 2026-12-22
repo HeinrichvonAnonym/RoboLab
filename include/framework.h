@@ -34,11 +34,13 @@ class Framework {
   void run_until_signal();
 
   void request_stop();
+  bool failed() const { return failed_; }
 
  private:
   struct Loaded;
   std::vector<std::unique_ptr<Loaded>> loaded_;
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> failed_{false};
   std::filesystem::path bringup_path_;
   std::filesystem::path repo_root_;
 };

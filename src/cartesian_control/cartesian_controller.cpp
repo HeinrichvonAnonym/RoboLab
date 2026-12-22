@@ -53,7 +53,7 @@ void CartesianController::set_joint_limits(const std::vector<double>& lower,
 }
 
 void CartesianController::seed_target(const std::vector<double>& q_current) {
-    if (q_current.empty()) {
+    if (q_current.size() < num_joints() || !std::all_of(q_current.begin(),q_current.end(),[](double v) { return std::isfinite(v); })) {
         return;
     }
     q_target_ = q_current;
@@ -106,6 +106,7 @@ bool CartesianController::apply_dpose(
     if (!target_seeded_ || q_target_.size() != num_joints()) {
         return false;
     }
+    for (double x : dpose) if (!std::isfinite(x)) return false;
 
     // Build dpose vector. Layout: [dx, dy, dz, droll, dpitch, dyaw].
     Eigen::Matrix<double, 6, 1> dx;
@@ -129,6 +130,7 @@ bool CartesianController::apply_dpose(
         damped(i, i) += lam2;
     }
     const Eigen::VectorXd dq = J.transpose() * damped.ldlt().solve(dx);
+    if (!dq.allFinite()) return false;
 
     // Clamp per-joint magnitude. A single key press should never move a
     // joint by more than max_dq_per_step_[i].

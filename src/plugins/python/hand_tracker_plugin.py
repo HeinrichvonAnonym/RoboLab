@@ -2,16 +2,15 @@
 """Track hands from Zenoh RGB frames, with GUI calls on the Python main thread.
 
 Dependencies (install in the interpreter used to launch this script):
-    python -m pip install 'mediapipe==1.1.0' 'eclipse-zenoh>=1' PyYAML numpy
-    python -m pip install 'protobuf==3.20.3'
-MediaPipe supplies OpenCV. Keep protobuf 3.20.3 for this repo's generated messages;
+    python -m pip install -r scripts/requirements-wave.txt
+The dependency file includes OpenCV and protobuf 3.20.3 for the generated messages;
 no protocol regeneration or dependency installation is performed by this script.
 
 Run from any directory:
     python /path/to/roboLab/src/plugins/python/hand_tracker_plugin.py
     python /path/to/roboLab/src/plugins/python/hand_tracker_plugin.py --config /path/to/config.yaml
 
-Results are available as ``plugin.latest_result``; this program publishes no messages.
+Results are available as ``plugin.latest_result``; Wave output is enabled only with a wave_mapping configuration.
 Image landmarks have normalized x/y and wrist-relative z. World landmarks are
 model estimates in meters relative to the hand center, not camera-frame positions.
 """
@@ -19,7 +18,7 @@ model estimates in meters relative to the hand center, not camera-frame position
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import math
@@ -67,6 +66,7 @@ class TrackerConfig:
     model_path: Path = Path("~/.cache/robolab/mediapipe/hand_landmarker.task")
     auto_download_model: bool = True
     connect: tuple[str, ...] = ()
+    wave_mapping: Path | None = None
 
 
 def load_config(path: Path | str = DEFAULT_CONFIG) -> TrackerConfig:
@@ -115,6 +115,8 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> TrackerConfig:
     if not isinstance(connect, list) or any(not isinstance(item, str) or not item for item in connect):
         raise ValueError("zenoh.connect must be a list of nonempty endpoint strings")
     values["connect"] = tuple(connect)
+    if root.get("wave_mapping"):
+        values["wave_mapping"] = (path.parent / root["wave_mapping"]).resolve()
     return TrackerConfig(**values)
 
 
@@ -203,6 +205,8 @@ class TrackerResult:
     received_monotonic: float
     rgb: np.ndarray
     hands: tuple[HandFeatures, ...]
+    output_status: str = ""
+    output_timeout: float = 0.3
 
 
 def extract_hands(result: Any) -> tuple[HandFeatures, ...]:
@@ -227,7 +231,7 @@ class MediaPipeDetector:
             from mediapipe.tasks.python import BaseOptions, vision
         except ImportError as exc:
             raise RuntimeError("MediaPipe dependencies are missing. Install with: "
-                               "python -m pip install 'mediapipe==1.1.0' "
+                               "python -m pip install -r scripts/requirements-wave.txt "
                                f"(import error: {exc})") from exc
         self.mp = mp
         model = ensure_model(config, stop_event)
@@ -269,6 +273,9 @@ def render_result(result: TrackerResult, cv2, max_width: int) -> np.ndarray:
                     (max(0, x), max(20, y - 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     age = max(0.0, time.monotonic() - result.received_monotonic)
     label = f"Hands: {len(result.hands)} | frame age: {age:.1f}s | Q / Esc to quit"
+    if result.output_status:
+        label = (result.output_status if age < result.output_timeout else
+                 result.output_status.split(":")[0] + ": stale frame") + " | " + label
     cv2.putText(image, label, (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
     return image
 
@@ -276,8 +283,10 @@ def render_result(result: TrackerResult, cv2, max_width: int) -> np.ndarray:
 class HandTrackerPlugin:
     """Standalone subscriber. Call run() on the main thread when visualization is enabled."""
 
-    def __init__(self, config: TrackerConfig):
+    def __init__(self, config: TrackerConfig, start_guide: bool = False):
         self.config = config
+        self._start_guide = start_guide
+        self._output = None
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._pending: tuple[bytes, int, float] | None = None
@@ -344,6 +353,12 @@ class HandTrackerPlugin:
                 hands = detector.process(rgb, last_timestamp)
                 rgb.setflags(write=False)
                 result = TrackerResult(last_timestamp, received_at, rgb, hands)
+                if self._output is not None:
+                    status = self._output.publish(result)
+                    corrected = tuple(replace(h, handedness=self._output.corrected_side(h.handedness).title())
+                                      for h in hands)
+                    result = replace(result, hands=corrected, output_status=status,
+                                     output_timeout=self._output.timeout)
                 with self._condition:
                     self._latest_result = result
                     self.processed_frames += 1
@@ -360,9 +375,17 @@ class HandTrackerPlugin:
 
     def _main_loop(self, cv2=None) -> None:
         last_report = 0.0
+        guide = None
+        if cv2 is not None and self._output is not None:
+            from wave_preview import MotionGuide
+            guide = MotionGuide(self._output.side, self._output.min_score)
+            if self._start_guide:
+                guide.key(ord("r"))
         try:
             if cv2 is not None:
                 cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+                if guide is not None:
+                    cv2.resizeWindow(WINDOW_NAME, 800, 760)
             while not self._stop_event.is_set():
                 result = self.latest_result
                 if cv2 is not None:
@@ -372,8 +395,14 @@ class HandTrackerPlugin:
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
                     else:
                         display = render_result(result, cv2, self.config.viewer_max_width)
+                    if guide is not None:
+                        guide.update(result, time.monotonic())
+                        display = guide.draw(display)
                     cv2.imshow(WINDOW_NAME, display)
-                    if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q"), 27):
+                    key = cv2.waitKey(1) & 0xFF
+                    if guide is not None:
+                        guide.key(key)
+                    if key in (ord("q"), ord("Q"), 27):
                         self.stop()
                     try:
                         visible = cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE)
@@ -410,6 +439,10 @@ class HandTrackerPlugin:
         if self.config.connect:
             config.insert_json5("connect/endpoints", json.dumps(self.config.connect))
         with zenoh.open(config) as session:
+            if self.config.wave_mapping is not None:
+                from wave_mapping import WaveOutput
+                image_message_type()  # also adds the repository protobuf package to sys.path
+                self._output = WaveOutput(session, self.config.wave_mapping)
             subscriber = session.declare_subscriber(self.config.rgb_topic, self._on_frame)
             self._worker = threading.Thread(target=self._process_frames, name="hand-tracker-inference")
             LOGGER.info("Subscribed to %s (pixel format %s)", self.config.rgb_topic, self.config.input_color_format)
@@ -432,11 +465,15 @@ class HandTrackerPlugin:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Hand tracker YAML configuration")
+    parser.add_argument("--headless", action="store_true", help="Disable the preview window")
+    parser.add_argument("--start-guide", action="store_true", help="Start the Wave motion guide on the first fresh hand")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(message)s")
     previous_handlers = {}
     try:
-        plugin = HandTrackerPlugin(load_config(args.config))
+        config = load_config(args.config)
+        plugin = HandTrackerPlugin(replace(config, enable_viewer=False) if args.headless else config,
+                                   start_guide=args.start_guide)
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(signum, lambda _sig, _frame: plugin.stop())
         plugin.run()

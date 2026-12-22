@@ -1,11 +1,15 @@
 #include "plugins/franka_plugin.h"
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <exception>
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sys/resource.h>
 #include <thread>
 
 #include <yaml-cpp/yaml.h>
@@ -107,7 +111,11 @@ void set_pose_from_transform(const std::array<double, 16>& transform, franka::Po
 
 }  // namespace
 
-FrankaPlugin::~FrankaPlugin() { stop_gripper_worker(); }
+FrankaPlugin::~FrankaPlugin() {
+  stop();
+  stop_telemetry();
+  if (message_system_) message_system_->close();
+}
 
 bool FrankaPlugin::initialize(const std::string& config_path) {
   config_path_ = config_path;
@@ -120,6 +128,7 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
 
     message_system_ = std::make_unique<MessageSystem>();
     message_system_->initialize();
+    if (!message_system_->is_open()) throw std::runtime_error("Cannot open Franka Zenoh session");
 
     if (root["dynamic"]) {
         const YAML::Node dyn = root["dynamic"];
@@ -178,13 +187,6 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
       state_machine_topic_ = "franka/state_machine";
     }
 
-    message_system_->subscribe(
-        cmd_topic_, std::bind(&FrankaPlugin::cmd_subscriber_callback, this, std::placeholders::_1, std::placeholders::_2));
-    message_system_->subscribe(
-        trigger_topic_,
-        std::bind(&FrankaPlugin::trigger_subscriber_callback, this,
-                  std::placeholders::_1, std::placeholders::_2));
-
     if (root["control_mode"]) {
       control_mode_ = root["control_mode"].as<std::string>();
     }
@@ -199,7 +201,7 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
 
     if (root["cmd_filter_alpha"]) {
       cmd_filter_alpha_ = root["cmd_filter_alpha"].as<double>();
-      if (cmd_filter_alpha_ <= 0.0 || cmd_filter_alpha_ > 1.0) {
+      if (!std::isfinite(cmd_filter_alpha_) || cmd_filter_alpha_ <= 0.0 || cmd_filter_alpha_ > 1.0) {
         std::cerr << "franka_plugin: cmd_filter_alpha must be in (0, 1] (got "
                   << cmd_filter_alpha_ << ")\n";
         return false;
@@ -241,6 +243,61 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
         return false;
       }
     }
+    const auto startup = root["startup_behavior"].as<std::string>("home");
+    if (startup != "home" && startup != "hold_current") throw std::runtime_error("Invalid startup_behavior");
+    hold_current_start_ = startup == "hold_current";
+    guarded_commands_ = root["guarded_commands"].as<bool>(false);
+    automatic_recovery_ = root["automatic_error_recovery"].as<bool>(true);
+    if (root["torque_limits"]) {
+      if (root["torque_limits"].size()!=7) throw std::runtime_error("Expected seven torque limits");
+      for (size_t i=0;i<7;++i) {
+        torque_limits_[i]=root["torque_limits"][i].as<double>();
+        if (!std::isfinite(torque_limits_[i]) || torque_limits_[i]<=0 || torque_limits_[i]>(i<4 ? 87 : 12))
+          throw std::runtime_error("Torque limit exceeds Panda joint rating");
+      }
+    }
+    for (double gain : kp_gains_) if (!std::isfinite(gain) || gain<0) throw std::runtime_error("Invalid stiffness");
+    for (double gain : kd_gains_) if (!std::isfinite(gain) || gain<0) throw std::runtime_error("Invalid damping");
+    require_wave_ = root["wave_payload"].IsDefined();
+    if (require_wave_) {
+      if (enable_gripper_ || !hold_current_start_ || !guarded_commands_ || automatic_recovery_)
+        throw std::runtime_error("Wave bringup requires hold_current, guarded commands, disabled gripper and manual error recovery");
+      const auto wave_cfg=root["wave_payload"];
+      const auto path=(std::filesystem::path(config_path).parent_path()/wave_cfg["profile"].as<std::string>()).lexically_normal();
+      tool_profile_=ToolProfile::load(path.string());
+      wave_model_=std::make_unique<WavePayloadModel>(tool_profile_.model_path);
+      const int timeout=wave_cfg["timeout_ms"].as<int>(300);
+      if (timeout<=0 || timeout>5000) throw std::runtime_error("Invalid Wave feedback timeout");
+      wave_interlock_=std::make_unique<WaveInterlock>(tool_profile_,uint64_t(timeout)*1000000);
+      if (!message_system_->subscribe(wave_cfg["state_topic"].as<std::string>(),[this](const auto&,const auto& bytes) {
+        wave::HandState msg;
+        if (!msg.ParseFromString(bytes)) msg.set_holding(false);
+        std::lock_guard<std::mutex> lock(wave_mutex_);
+        wave_interlock_->state(msg);
+      })) throw std::runtime_error("Cannot subscribe to Wave feedback");
+      if (!message_system_->subscribe(wave_cfg["payload_topic"].as<std::string>(),[this](const auto&,const auto& bytes) {
+        wave::ToolPayload msg;
+        if (!msg.ParseFromString(bytes)) msg.set_ready(false);
+        try {
+          if (!valid_tool_payload(msg,tool_profile_)) throw std::runtime_error("Invalid tool payload");
+          const std::vector<double> q(msg.held_position_rad().begin(),msg.held_position_rad().end());
+          const auto expected=wave_model_->calculate(q,tool_profile_.flange_T_model);
+          if (std::abs(expected.mass-msg.mass_kg())>1e-8 ||
+              (expected.com-Eigen::Map<const Eigen::Vector3d>(msg.flange_com_m().data())).norm()>1e-8 ||
+              (expected.inertia-Eigen::Map<const Eigen::Matrix3d>(msg.inertia_kg_m2().data())).norm()>1e-8)
+            throw std::runtime_error("Tool payload disagrees with pinned model");
+        } catch (...) { msg.set_ready(false); }
+        std::lock_guard<std::mutex> lock(wave_mutex_);
+        wave_interlock_->payload(msg);
+      })) throw std::runtime_error("Cannot subscribe to Wave payload");
+      validate_empty_end_effector(robot_->readOnce());
+      int realtime=0;
+      std::ifstream("/sys/kernel/realtime") >> realtime;
+      struct rlimit limit{};
+      if (realtime!=1 || getrlimit(RLIMIT_RTPRIO,&limit)!=0 || limit.rlim_cur<99)
+        throw std::runtime_error("Wave hardware bringup requires a realtime kernel and rtprio>=99; run the system preparation and log in again after boot");
+    }
+
     if (enable_gripper_) {
       gripper_options_.open_width = gripper_max_width_;
       gripper_options_.closed_width = gripper_closed_width_;
@@ -300,6 +357,14 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
           [](const std::string& message) { std::cout << "[FrankaPlugin] gripper " << message << '\n'; });
     }
 
+    // Callbacks can run as soon as subscribe() returns. All configuration and
+    // devices must be initialized before exposing these subscribers.
+    if (!message_system_->subscribe(cmd_topic_,
+        std::bind(&FrankaPlugin::cmd_subscriber_callback,this,std::placeholders::_1,std::placeholders::_2)) ||
+        !message_system_->subscribe(trigger_topic_,
+        std::bind(&FrankaPlugin::trigger_subscriber_callback,this,std::placeholders::_1,std::placeholders::_2)))
+      throw std::runtime_error("Cannot subscribe to Franka command/trigger topics");
+
   } catch (const YAML::Exception& e) {
     std::cerr << "franka_plugin: YAML error in " << config_path << ": " << e.what() << '\n';
     return false;
@@ -335,149 +400,64 @@ bool FrankaPlugin::initialize(const std::string& config_path) {
 }
 
 const char* FrankaPlugin::control_state_name(ControlState state) {
-  switch (state) {
-    case ControlState::kInit:
-      return "init";
-    case ControlState::kGoHome:
-      return "gohome";
-    case ControlState::kStandby:
-      return "standby";
-    case ControlState::kInference:
-      return "inference";
-  }
-  return "?";
+  return ArmControlSession::name(state);
 }
 
 bool FrankaPlugin::publish_control_state(ControlState state) {
-  if (!message_system_ || state_machine_topic_.empty()) {
-    return false;
-  }
-  const char* state_name = control_state_name(state);
   std::lock_guard<std::mutex> lock(publish_mutex_);
-  if (!message_system_->publish(state_machine_topic_, state_name)) {
-    std::cout << "franka_plugin: publish_control_state failed (" << state_name << ")\n";
-    return false;
-  }
-  return true;
+  return message_system_ && message_system_->publish(state_machine_topic_,control_state_name(state));
 }
 
-void FrankaPlugin::reset_control_session(const franka::RobotState& robot_state) {
-  std::lock_guard<std::mutex> transition(control_transition_mutex_);
-  control_state_.store(ControlState::kInit);
+void FrankaPlugin::reset_control_session(const franka::RobotState& state) {
+  session_.reset(hold_current_start_,monotonic_ns());
+  control_epoch_=session_.epoch();
+  control_state_=session_.phase();
+  trigger_requested_=false;
+  {
+    std::lock_guard<std::mutex> lock(target_mutex_);
+    q_target_=state.q;
+    target_epoch_=session_.epoch();
+    target_stamp_=0;
+    has_target_=false;
+  }
+  q_target_filtered_=state.q;
   if (gripper_worker_) gripper_worker_->set_enabled(false);
-  {
-    std::lock_guard<std::mutex> lock(target_mutex_);
-    q_target_ = robot_state.q;
-    has_target_ = false;
-  }
-  q_target_filtered_ = robot_state.q;
-  cmd_filter_primed_ = true;
-  publish_control_state(ControlState::kInit);
-  std::cout << "[FrankaPlugin] control session reset -> init\n";
+  capture_telemetry(state);
+  std::cout << "franka: session ready, state=" << control_state_name(session_.phase())
+            << "; F2 to enable/pause\n";
 }
 
-void FrankaPlugin::enter_inference_from_control(const franka::RobotState& robot_state) {
-  {
-    std::lock_guard<std::mutex> lock(target_mutex_);
-    q_target_ = robot_state.q;
-    has_target_ = true;
-  }
-  q_target_filtered_ = robot_state.q;
-  std::cout << "[FrankaPlugin] standby trigger accepted -> inference\n";
+void FrankaPlugin::trigger_subscriber_callback(const std::string&, const std::string& payload) {
+  if (payload=="trigger") trigger_requested_=true;
 }
 
-void FrankaPlugin::trigger_subscriber_callback(const std::string& key, const std::string& payload) {
-  std::lock_guard<std::mutex> transition(control_transition_mutex_);
-  if (payload != "trigger") {
-    std::cout << "[FrankaPlugin] ignoring trigger payload on '" << key
-              << "' (bytes=" << payload.size() << ")\n";
-    return;
-  }
-
-  ControlState expected = ControlState::kInit;
-  if (control_state_.compare_exchange_strong(expected, ControlState::kGoHome)) {
-    publish_control_state(ControlState::kGoHome);
-    std::cout << "[FrankaPlugin] trigger: init -> gohome\n";
-    return;
-  }
-
-  expected = ControlState::kStandby;
-  if (control_state_.compare_exchange_strong(expected, ControlState::kInference)) {
-    if (gripper_worker_) gripper_worker_->set_enabled(true);
-    publish_control_state(ControlState::kInference);
-    return;
-  }
-
-  expected = ControlState::kInference;
-  if (control_state_.compare_exchange_strong(expected, ControlState::kStandby)) {
-    if (gripper_worker_) gripper_worker_->set_enabled(false);
-    publish_control_state(ControlState::kStandby);
-    std::cout << "[FrankaPlugin] trigger: inference -> standby\n";
-    return;
-  }
-
-  const ControlState state = control_state_.load();
-  std::cout << "[FrankaPlugin] trigger ignored in " << control_state_name(state) << "\n";
-}
-
-void FrankaPlugin::cmd_subscriber_callback(const std::string& key, const std::string& payload) {
-  uint64_t gripper_session = 0;
-  {
-    std::lock_guard<std::mutex> transition(control_transition_mutex_);
-    if (control_state_.load() != ControlState::kInference) {
-      return;
-    }
-    // Capture the session atomically with the state check, before parsing.
-    gripper_session = gripper_worker_ ? gripper_worker_->session() : 0;
-  }
-
+void FrankaPlugin::cmd_subscriber_callback(const std::string&, const std::string& payload) {
   franka::RobotCommand cmd;
-  if (!cmd.ParseFromString(payload)) {
-    std::cerr << "franka_plugin: RobotCommand protobuf parse failed (key=" << key << ", bytes=" << payload.size()
-              << ")\n";
-    return;
+  if (!cmd.ParseFromString(payload) || (cmd.joints_size()!=7 && cmd.joints_size()!=8)) return;
+  if (guarded_commands_ && (!fresh_sample(cmd.monotonic_ns(),monotonic_ns(),300000000) || !cmd.control_epoch())) return;
+  constexpr std::array<double,7> lower{{-2.8973,-1.7628,-2.8973,-3.0718,-2.8973,-0.0175,-2.8973}};
+  constexpr std::array<double,7> upper{{ 2.8973, 1.7628, 2.8973,-0.0698, 2.8973, 3.7525, 2.8973}};
+  for (int i=0;i<cmd.joints_size();++i) {
+    const auto& joint=cmd.joints(i);
+    if (!std::isfinite(joint.position()) || !std::isfinite(joint.velocity()) || !std::isfinite(joint.effort())) return;
+    if (i<7 && (joint.position()<lower[i] || joint.position()>upper[i])) return;
   }
-  
-  if (cmd.joints_size() != 7 && cmd.joints_size() != 8) {
-    std::cerr << "franka_plugin: expected 7 or 8 command joints, got " << cmd.joints_size() << "\n";
-    return;
-  }
-  
-  // Update target positions (thread-safe)
+  const auto epoch=control_epoch_.load();
+  if (!control_active_ || control_state_!=ControlState::kInference ||
+      (require_wave_ && (!tool_ready_ || monotonic_ns()>=tool_valid_until_)) ||
+      (guarded_commands_ && cmd.control_epoch()!=epoch)) return;
+  const auto gripper_session=gripper_worker_ ? gripper_worker_->session() : 0;
   {
     std::lock_guard<std::mutex> lock(target_mutex_);
-    for (int i = 0; i < 7; ++i) {
-      q_target_[i] = cmd.joints(i).position();
-    }
-    has_target_ = true;
+    if (control_epoch_!=epoch || control_state_!=ControlState::kInference) return;
+    if (guarded_commands_ && target_epoch_==epoch && cmd.monotonic_ns()<=target_stamp_) return;
+    for (size_t i=0;i<7;++i) q_target_[i]=cmd.joints(i).position();
+    target_epoch_=epoch;
+    target_stamp_=cmd.monotonic_ns();
+    has_target_=true;
   }
-
-  if (cmd.joints_size() == 8) {
-    if (!enable_gripper_) {
-      static bool warned_gripper_disabled = false;
-      if (!warned_gripper_disabled) {
-        std::cerr << "franka_plugin: received 8D command but gripper is disabled\n";
-        warned_gripper_disabled = true;
-      }
-    } else if (gripper_worker_) {
-      gripper_worker_->submit(cmd.joints(7).position(), gripper_session);
-    }
-  }
-  
-  // Debug output
-  static int cmd_counter = 0;
-  if (cmd_counter++ % 50 == 0) {
-  //   std::cout << "[FrankaPlugin] CMD: [";
-  //   for (int i = 0; i < 7; ++i) {
-  //     std::cout << cmd.joints(i).position();
-  //     if (i < 6) std::cout << ", ";
-  //   }
-  //   std::cout << "]";
-  //   if (cmd.joints_size() == 8) {
-  //     std::cout << " gripper=" << cmd.joints(7).position();
-  //   }
-  //   std::cout << "\n";
-  }
+  if (cmd.joints_size()==8 && enable_gripper_ && gripper_worker_)
+    gripper_worker_->submit(cmd.joints(7).position(),gripper_session);
 }
 
 void FrankaPlugin::gripper_state_loop() {
@@ -524,210 +504,124 @@ void FrankaPlugin::stop_gripper_worker() {
   if (gripper_state_thread_.joinable()) gripper_state_thread_.join();
 }
 
-bool FrankaPlugin::go_home_cmd(const franka::RobotState& robot_state, std::array<double, 7>& q_cmd) {
-  // Command home position directly; rate limiter (kMaxJointStep) controls velocity.
-  // Returns true when all joints are within threshold of home (homing complete).
-  constexpr double kHomeThreshold = 0.05;  // rad (~1.1 deg)
-
-  bool all_at_home = true;
-  for (int i = 0; i < 7; ++i) {
-    const double error = arm_home_[i] - robot_state.q[i];
-    const double abs_error = std::abs(error);
-    
-    if (abs_error > kHomeThreshold) {
-      all_at_home = false;
-    }
-    
-    // Always command home position; rate limiter in control loop handles velocity
-    q_cmd[i] = arm_home_[i];
-  }
-
-  static int go_home_debug = 0;
-  if (go_home_debug++ % 500 == 0) {
-    std::cout << "[FrankaPlugin] go_home: ";
-    for (int i = 0; i < 7; ++i) {
-      std::cout << "j" << i << "=" << std::abs(arm_home_[i] - robot_state.q[i]) << " ";
-    }
-    std::cout << (all_at_home ? "COMPLETE" : "...") << "\n";
-  }
-
-  return all_at_home;
+bool FrankaPlugin::go_home_cmd(const franka::RobotState& state, std::array<double,7>& command) {
+  command=arm_home_;
+  for (size_t i=0;i<7;++i) if (std::abs(state.q[i]-arm_home_[i])>0.05) return false;
+  return true;
 }
 
 void FrankaPlugin::run() {
-  stop_ = false;
-  std::cout << "franka_plugin: run loop started\n";
-  if (!robot_) {
-    std::cerr << "franka_plugin: robot not initialized\n";
-    if (message_system_) {
-      message_system_->close();
-    }
-    return;
-  }
-
-  if (kp_gains_.size() != 7 || kd_gains_.size() != 7) {
-    std::cerr << "franka_plugin: control requires dynamic.kp and dynamic.kd with 7 values each\n";
-    if (message_system_) {
-      message_system_->close();
-    }
+  if (!robot_ || kp_gains_.size()!=7 || kd_gains_.size()!=7) {
+    std::cerr << "franka: robot and seven finite PD gains are required\n";
     return;
   }
   if (enable_gripper_ && gripper_worker_) {
-    std::lock_guard<std::mutex> lifecycle(gripper_lifecycle_mutex_);
-    if (!stop_ && !gripper_state_thread_.joinable()) {
+    std::lock_guard<std::mutex> lock(gripper_lifecycle_mutex_);
+    if (!stop_) {
       gripper_worker_->start();
-      gripper_reader_stop_ = false;
-      gripper_state_thread_ = std::thread(&FrankaPlugin::gripper_state_loop, this);
+      gripper_reader_stop_=false;
+      gripper_state_thread_=std::thread(&FrankaPlugin::gripper_state_loop,this);
     }
   }
-  constexpr double kTauLimit = 60.0;  // Conservative software saturation.
-
-  std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
-
-
-  while(!stop_) {
-  try{
-    const franka::RobotState initial_state = robot_->readOnce();
-    
-    // Every new libfranka control session starts inert and waits for triggers.
-    std::array<double, 7> q_des = initial_state.q;
-    reset_control_session(initial_state);
-    ControlState previous_state = ControlState::kInit;
-
-
-    robot_->control(
-        [&](const franka::RobotState& robot_state, franka::Duration /*duration*/) -> franka::Torques {
-          // Get target command
-          std::array<double, 7> q_cmd = q_des;
-          const ControlState state = control_state_.load();
-          if (previous_state != ControlState::kInference &&
-              state == ControlState::kInference) {
-            enter_inference_from_control(robot_state);
-          }
-
-          if (state == ControlState::kInit) {
-            q_target_filtered_ = robot_state.q;
-          } else if (state == ControlState::kGoHome) {
-            if (go_home_cmd(robot_state, q_cmd)) {
-              control_state_.store(ControlState::kStandby);
-              publish_control_state(ControlState::kStandby);
-              std::cout << "[FrankaPlugin] go_home complete -> standby\n";
-            }
-            q_target_filtered_ = robot_state.q;
-          } else if (state == ControlState::kStandby) {
-            q_target_filtered_ = robot_state.q;
-          } else if (state == ControlState::kInference) {
-            std::array<double, 7> q_target_snapshot;
-            bool has_target_snapshot = false;
-            {
-              std::lock_guard<std::mutex> lock(target_mutex_);
-              q_target_snapshot = q_target_;
-              has_target_snapshot = has_target_.load();
-            }
-            if (!has_target_snapshot) {
-              q_target_snapshot = robot_state.q;
-            }
-            // First-order IIR low-pass to absorb step jitter on q_target_ that
-            // arrives at coarse rates (recorded data, replayer, IK at 30 Hz).
-            // alpha=1.0 -> passthrough; smaller alpha smooths more.
-            const double a = cmd_filter_alpha_;
-            for (size_t i = 0; i < 7; ++i) {
-              q_target_filtered_[i] =
-                  a * q_target_snapshot[i] + (1.0 - a) * q_target_filtered_[i];
-            }
-            q_cmd = q_target_filtered_;
-          }
-          previous_state = control_state_.load();
-
-          // Rate-limit q_des towards q_cmd for safety
-          for (size_t i = 0; i < 7; ++i) {
-            double delta = q_cmd[i] - q_des[i];
-            if (delta > kMaxJointStep) {
-              delta = kMaxJointStep;
-            } else if (delta < -kMaxJointStep) {
-              delta = -kMaxJointStep;
-            }
-            q_des[i] += delta;
-          }
-          
-          // PD control: tau = Kp * (q_des - q) + Kd * (0 - dq)
-          std::array<double, 7> tau_d{};
-          for (size_t i = 0; i < 7; ++i) {
-            const double pos_err = q_des[i] - robot_state.q[i];  
-            const double vel_err = -robot_state.dq[i];
-            double tau = kp_gains_[i] * pos_err + kd_gains_[i] * vel_err;
-            if (tau > kTauLimit) {
-              tau = kTauLimit;
-            } else if (tau < -kTauLimit) {
-              tau = -kTauLimit;
-            }
-            tau_d[i] = tau;
-          }
-          
-          // Debug: show position error direction periodically
-          static int ctrl_debug = 0;
-          if (ctrl_debug++ % 1000 == 0) {
-            // std::cout << "[FrankaPlugin] q_des[0]=" << q_des[0] 
-            //           << " q=" << robot_state.q[0]
-            //           << " err=" << (q_des[0] - robot_state.q[0])
-            //           << " tau=" << tau_d[0] << "\n";
-          }
-
-          franka::Torques cmd(tau_d);
-          if (stop_) {
-            return franka::MotionFinished(cmd);
-          }
-          
-          // Publish state at ~50Hz
-          std::chrono::steady_clock::time_point end_time = std::chrono::steady_clock::now();
-          if(end_time - start_time > std::chrono::milliseconds(20)){
-            start_time = end_time;
-            if (!publish_state(robot_state)){
-              std::cout << "franka_plugin: publish_state failed\n"<<std::endl;
-              return franka::MotionFinished(cmd);
-            }
-          }
-          return cmd;
-        },
-        true,
-        1000.0);
-      } catch (const std::exception& e) {
-        // libfranka throws franka::Exception, a std::exception. exception.h
-        // cannot be included in this file: both it and franka.pb.h define
-        // franka::RobotCommand.
-        std::cerr << "[FrankaPlugin] control exception: " << e.what() << '\n';
-        if (gripper_worker_) gripper_worker_->set_enabled(false);
-        try {
-          robot_->automaticErrorRecovery();
-          std::cout << "[FrankaPlugin] automatic error recovery succeeded\n";
-        } catch (const std::exception& recovery_error) {
-          std::cerr << "[FrankaPlugin] automatic error recovery failed: "
-                    << recovery_error.what() << '\n';
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  telemetry_stop_=false;
+  telemetry_thread_=std::thread(&FrankaPlugin::telemetry_loop,this);
+  while (!stop_) {
+    try {
+      auto initial=robot_->readOnce();
+      if (require_wave_ && !prepare_wave_load(&initial)) break;
+      reset_control_session(initial);
+      std::array<double,7> desired=initial.q, target=initial.q;
+      control_active_=true;
+      robot_->control([&](const franka::RobotState& state,franka::Duration period)->franka::Torques {
+        // Expiry is checked in the FCI thread even if the non-RT publisher stalls.
+        const bool healthy=!require_wave_ || (tool_ready_.load() && monotonic_ns()<tool_valid_until_.load());
+        std::array<double,7> home;
+        const bool home_reached=session_.phase()==ControlState::kGoHome && go_home_cmd(state,home);
+        if (session_.advance(healthy,trigger_requested_.exchange(false),home_reached)) {
+          // Freeze at measurement on pause, and discard every previous target on enable.
+          desired=state.q; target=state.q; q_target_filtered_=state.q;
+          control_epoch_=session_.epoch();
+          control_state_=session_.phase();
         }
-      } catch (...) {
-        std::cerr << "[FrankaPlugin] control exception: unknown\n";
-        if (gripper_worker_) gripper_worker_->set_enabled(false);
+        std::array<double,7> command=desired;
+        if (session_.phase()==ControlState::kGoHome) {
+          command=arm_home_;
+        } else if (session_.phase()==ControlState::kInference) {
+          // Never block the FCI thread on a Zenoh callback.
+          std::unique_lock<std::mutex> lock(target_mutex_,std::try_to_lock);
+          if (lock.owns_lock() && has_target_ && target_epoch_==session_.epoch()) target=q_target_;
+          for (size_t i=0;i<7;++i) {
+            q_target_filtered_[i]=cmd_filter_alpha_*target[i]+(1-cmd_filter_alpha_)*q_target_filtered_[i];
+          }
+          command=q_target_filtered_;
+        }
+        const double step=0.5*std::clamp(period.toSec(),0.0,0.002);
+        // libfranka compensates gravity using the verified setLoad parameters.
+        // These are only PD torques; adding model.gravity() would double count it.
+        std::array<double,7> torque{};
+        for (size_t i=0;i<7;++i) {
+          desired[i]+=std::clamp(command[i]-desired[i],-step,step);
+          torque[i]=std::clamp(kp_gains_[i]*(desired[i]-state.q[i])-kd_gains_[i]*state.dq[i],
+                               -torque_limits_[i],torque_limits_[i]);
+        }
+        capture_telemetry(state);
+        franka::Torques output(torque);
+        if (stop_ || publish_failed_ || (require_wave_ && reload_tool_)) return franka::MotionFinished(output);
+        return output;
+      },true,1000.0);
+      control_active_=false;
+      tool_ready_=false;
+      if (gripper_worker_) gripper_worker_->set_enabled(false);
+      if (publish_failed_) {
+        std::cerr << "franka: telemetry publishing failed; ending control\n";
+        break;
+      }
+      // A new Wave hold session requires setLoad while no FCI control is running.
+      // prepare_wave_load() checks the current heartbeat and resets to standby.
+    } catch (const std::exception& e) {
+      control_active_=false; tool_ready_=false;
+      control_state_=ControlState::kInit;
+      if (gripper_worker_) gripper_worker_->set_enabled(false);
+      std::cerr << "franka: control stopped: " << e.what() << '\n';
+      if (stop_) break;
+      trigger_requested_=false;
+      if (!automatic_recovery_) {
+        std::cerr << "franka: resolve the fault/user stop, then F2 to retry; a separate F2 is required to enable motion\n";
+        while (!stop_ && !trigger_requested_.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      if (stop_) break;
+      try { robot_->automaticErrorRecovery(); }
+      catch (const std::exception& recovery) {
+        std::cerr << "franka: recovery failed: " << recovery.what() << '\n';
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
       }
+    }
   }
-
-  std::cout << "franka_plugin: run loop exited\n";
+  control_active_=false;
+  stop_telemetry();
   stop_gripper_worker();
-  robot_->stop();
-  // Close Zenoh on the run thread so no concurrent publish_state() + close() race.
-  if (message_system_) {
-    message_system_->close();
-  }
+  if (message_system_) message_system_->close();
+  std::cout << "franka: control loop exited\n";
 }
 
-bool FrankaPlugin::publish_state(const franka::RobotState& robot_state) {
+bool FrankaPlugin::publish_state(const franka::RobotState& robot_state, ControlState phase,
+                                uint64_t epoch, uint64_t stamp, uint64_t tool_session) {
   try
   {
     // std::cout << "franka_plugin: publish_state started\n"<<std::endl;
     franka::RobotObservation obs;
     obs.set_type(franka::RobotObservation::TYPE_JOINT_TARGET);
     obs.set_mode(control_mode_);
+    obs.set_control_state(control_state_name(phase));
+    obs.set_control_epoch(epoch);
+    obs.set_monotonic_ns(stamp);
+    obs.set_load_mass_kg(robot_state.m_load);
+    obs.set_end_effector_mass_kg(robot_state.m_ee);
+    for (double x:robot_state.F_x_Cload) obs.add_load_com_m(x);
+    for (double x:robot_state.I_load) obs.add_load_inertia_kg_m2(x);
+    obs.set_wave_hold_session(tool_session);
+    obs.set_wave_load_verified(require_wave_ && tool_session!=0);
+    obs.set_sequence(state_sequence_++);
     for(int i = 0; i < 7; ++i) {
       auto* joint = obs.add_joints();
       joint->set_position(robot_state.q[i]);
@@ -743,6 +637,12 @@ bool FrankaPlugin::publish_state(const franka::RobotState& robot_state) {
     force->set_tz(robot_state.O_F_ext_hat_K[5]);
     set_pose_from_transform(robot_state.O_T_EE, obs.mutable_pose_ee());
     set_pose_from_transform(robot_state.O_T_EE_d, obs.mutable_pose_ee_d());
+    Eigen::Map<const Eigen::Matrix4d> O_T_EE(robot_state.O_T_EE.data());
+    Eigen::Map<const Eigen::Matrix4d> F_T_EE(robot_state.F_T_EE.data());
+    Eigen::Matrix4d flange=O_T_EE*F_T_EE.inverse();
+    std::array<double,16> flange_array;
+    std::copy(flange.data(),flange.data()+16,flange_array.begin());
+    set_pose_from_transform(flange_array,obs.mutable_pose_flange());
     if (enable_gripper_ && gripper_worker_) {
       const auto feedback = gripper_worker_->feedback();
       if (feedback.valid) {

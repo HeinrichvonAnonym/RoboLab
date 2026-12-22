@@ -1,0 +1,7 @@
+topic:
+  rgb: realsense/rgb
+input_color_format: RGB
+enable_viewer: true
+fps: 15
+num_hands: 2
+wave_mapping: ../wave_plugin_config.yaml

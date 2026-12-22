@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <thread>
@@ -95,6 +96,12 @@ bool KeyboardPlugin::load_config(const std::string& config_path) {
   }
   if (root["angular_step"]) {
     angular_step_ = root["angular_step"].as<double>();
+  }
+  if (!std::isfinite(linear_step_) || !std::isfinite(angular_step_) ||
+      linear_step_ <= 0 || angular_step_ <= 0) return false;
+  if (root["require_tty"].as<bool>(false) && !isatty(STDIN_FILENO)) {
+    std::cerr << "keyboard_plugin: this configuration requires an interactive terminal\n";
+    return false;
   }
 
   if (!root["keys_mapping"] || !root["keys_mapping"].IsMap()) {
@@ -203,6 +210,8 @@ void KeyboardPlugin::restore_mode() {
 
 bool KeyboardPlugin::publish_direction(Direction d) {
   franka::CartesianDPoseCmd msg;
+  msg.set_monotonic_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
   msg.set_dx(0.0f);
   msg.set_dy(0.0f);
   msg.set_dz(0.0f);
@@ -243,7 +252,6 @@ bool KeyboardPlugin::publish_trigger() {
 }
 
 void KeyboardPlugin::run() {
-  stop_ = false;
   std::cout << "keyboard_plugin: run loop started\n";
 
   if (!enter_raw_mode()) {
@@ -271,6 +279,7 @@ void KeyboardPlugin::run() {
       std::cerr << "keyboard_plugin: poll failed: " << std::strerror(errno) << '\n';
       break;
     }
+    if (rc > 0 && (pfd.revents & (POLLHUP|POLLERR|POLLNVAL))) break;
     if (rc == 0 || !(pfd.revents & POLLIN)) {
       continue;
     }

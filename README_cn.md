@@ -157,3 +157,43 @@ Google libwebrtc 使用锁定 submodule、独立依赖准备和本机 DataChanne
 ---
 
 *英文版说明见 [README.md](README.md)。*
+
+## D435i 手势控制 Sharpa Wave
+
+Panda + W01 右手的独立保持/键盘管线使用 `./start_franka_wave.sh`，
+操作步骤见 [Panda + Wave 启动说明](scripts/README_franka_wave.md)，
+系统准备见 [实时内核说明](scripts/README_franka_realtime.md)。
+此入口不启动相机，安装变换未确认时会阻断控制。
+
+在仓库根目录构建相机、宿主和 Wave 插件。需要系统 Protobuf、zenoh-c 和项目的常规编译依赖。若处于 conda base，请先用 `conda deactivate` 切回系统工具链，避免 CMake 混用 conda 的 Protobuf 和系统 protoc。下面使用专用 Python 3.10 环境，首次启动会把 Hand Landmarker 模型下载到用户缓存。
+
+```bash
+git submodule update --init --depth 1 third_party/serial
+cmake -S . -B build -DROBOLAB_BUILD_KINECT=OFF -DROBOLAB_BUILD_FRANKA=OFF \
+  -DROBOLAB_BUILD_ROS_BRIDGE=OFF -DROBOLAB_BUILD_LIBREALSENSE=ON
+cmake --build build -j8 --target robo_lab_main realsense_plugin wave_plugin
+python3.10 -m venv build/wave-venv
+build/wave-venv/bin/pip install -r scripts/requirements-wave.txt
+./start_wave_teleop.sh --side right
+```
+
+默认空跑会打开手部预览，并按 SDK 顺序打印最终目标角（弧度）。窗口下方显示中文动作提示和所选侧跟踪状态。点选窗口后按空格开始或暂停，按 R 重新开始。启动时加 `--start-guide`，检测到同侧手后自动开始倒计时。每步取得所需手侧的连续画面 3 秒后切换；倒计时用于引导动作，不对具体手势打分。暂停提示期间遥操作继续。中文字体使用 Noto CJK 或 Droid Sans Fallback，缺少字体时显示英文。用 `--headless` 关闭窗口，`--side left` 选择左手，`--model W02` 可空跑 21 关节布局。Ctrl-C 或关闭预览会停止两个进程。其他解释器可用 `WAVE_PYTHON` 指定。
+
+**真机**需要项目内的 `third_party/sharpa-wave-sdk`。这是官方子模块，运行库需按[SDK 准备说明](scripts/README_franka_wave.md#构建与无硬件检查)从 v5.2.0 Release 单独安装，`.so` 不提交到 Git。重新配置编译后，显式启动真机模式。单侧存在多个设备时，加 `--serial 设备序列号` 绑定其中一个。
+
+```bash
+cmake -S . -B build -DROBOLAB_BUILD_WAVE_HARDWARE=ON
+cmake --build build -j8 --target wave_plugin
+./start_wave_teleop.sh --live --side right
+```
+
+D435i 插件发布 `realsense/rgb`。Python 订阅 RGB8，以 21 个手部关键点计算关节目标，每个处理帧发布一次 `wave.JointTarget`。独立控制器可向同机的 `wave/left/joint_target` 或 `wave/right/joint_target` 发送该 protobuf。填入匹配的 `side`、原始输入帧的本机单调接收时间（纳秒）、`tracking_valid` 及完整的 SDK 名称到弧度的映射。无效跟踪帧只需填写手侧、时间和 false。W01 使用 22 个关节；W02 接受自身 21 个关节或完整 W01 映射，跳过小指 CMC。
+
+真机采用 MIT 关节阻抗控制。每条命令包含限速后的目标角（rad）、零目标速度（rad/s）和零前馈力矩（Nm）。刚度与阻尼由设备固件的默认增益决定。启动时插件会读回控制模式，确认进入 MIT 后才接受手势控制。
+
+映射、各轴角度范围、中性值、增益、平滑系数和速率上限在 [Wave 配置](config/plugins/wave_plugin_config.yaml) 中。并指时的手部侧摆零点由 `splay_reference_deg` 指定。人手向拇指一侧为正；Wave 四指 MCP 侧摆正角朝小指一侧，因此配置使用负增益。摄像头输入水平翻转时可切换 `swap_handedness`，用单侧人手核对预览标签。拇指 MCP 侧摆和小指 CMC 默认保持中性。丢手或 300 ms 没有新鲜目标时停止下发；连续 3 帧恢复后，从设备读回角度或上次模拟位置限速续跟。
+
+```bash
+build/wave-venv/bin/python -m unittest discover -s tests -p test_hand_tracker_plugin.py
+build/wave-venv/bin/python -m unittest discover -s tests -p test_wave_teleop.py
+```

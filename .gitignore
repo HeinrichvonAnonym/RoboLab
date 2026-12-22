@@ -1,5 +1,8 @@
 build/
 build.incompatible-glibc/
+# Local shared libraries and versioned SONAME files are build/install artifacts.
+*.so
+*.so.*
 proto/*.cc
 proto/*.h
 proto/*.pb.h

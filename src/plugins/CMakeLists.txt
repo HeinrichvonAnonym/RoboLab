@@ -24,9 +24,14 @@ endif()
 
 find_package(Eigen3 REQUIRED)
 
+add_library(robo_lab_wave_support STATIC wave_payload.cpp)
+target_include_directories(robo_lab_wave_support PUBLIC "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(robo_lab_wave_support PUBLIC robo_lab_proto Eigen3::Eigen yaml-cpp::yaml-cpp Threads::Threads)
+set_target_properties(robo_lab_wave_support PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # Franka plugin
 if(ROBOLAB_BUILD_FRANKA)
-  add_library(franka_plugin MODULE franka_plugin.cpp gripper_worker.cpp)
+  add_library(franka_plugin MODULE franka_plugin.cpp franka_wave_support.cpp gripper_worker.cpp)
 
 
   target_include_directories(franka_plugin PRIVATE
@@ -40,6 +45,7 @@ if(ROBOLAB_BUILD_FRANKA)
           Franka::Franka
           robotiq_gripper
           Eigen3::Eigen
+          robo_lab_wave_support
           )
 
   # Plugin is dlopen'd; it must resolve MessageSystem etc. from the same librobo_lab.so as the executable.
@@ -164,6 +170,7 @@ set_target_properties(
 )
 
 target_compile_features(cartesian_control_plugin PRIVATE cxx_std_17)
+target_link_libraries(cartesian_control_plugin PRIVATE robo_lab_wave_support)
 
 # Recorder plugin (Zenoh -> HDF5 on stop)
 find_package(PkgConfig QUIET)
@@ -284,4 +291,19 @@ if(ROBOLAB_BUILD_ROS_BRIDGE)
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
     BUILD_RPATH "${CMAKE_BINARY_DIR}/src")
   target_compile_features(ros_bridge_plugin PRIVATE cxx_std_17)
+endif()
+
+# The dry-run Wave receiver has no vendor SDK dependency.
+option(ROBOLAB_BUILD_WAVE_HARDWARE "Link the Sharpa Wave SDK for live hand control" OFF)
+add_library(wave_plugin MODULE wave_plugin.cpp)
+target_link_libraries(wave_plugin PRIVATE robo_lab robo_lab_proto yaml-cpp::yaml-cpp robo_lab_wave_support)
+set_target_properties(wave_plugin PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins")
+if(ROBOLAB_BUILD_WAVE_HARDWARE)
+  set(_wave_sdk "${CMAKE_SOURCE_DIR}/third_party/sharpa-wave-sdk")
+  if(NOT EXISTS "${_wave_sdk}/lib/libsharpa-wave-sdk.so")
+    message(FATAL_ERROR "Initialize third_party/sharpa-wave-sdk, then run scripts/prepare_wave_sdk.sh with the installed SDK 5.2.0 directory; see scripts/README_franka_wave.md")
+  endif()
+  target_include_directories(wave_plugin PRIVATE "${_wave_sdk}/include")
+  target_link_libraries(wave_plugin PRIVATE "${_wave_sdk}/lib/libsharpa-wave-sdk.so")
+  target_compile_definitions(wave_plugin PRIVATE ROBOLAB_WAVE_HARDWARE=1)
 endif()

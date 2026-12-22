@@ -4,6 +4,8 @@
 #include "message_system.h"
 #include "plugins/gripper_worker.h"
 #include "plugins/robotiq_gripper.h"
+#include "plugins/arm_control_session.h"
+#include "plugins/wave_payload.h"
 
 #include <array>
 #include <atomic>
@@ -37,12 +39,7 @@ class FrankaPlugin : public Plugin {
   bool go_home_cmd(const franka::RobotState& robot_state, std::array<double, 7>& q_cmd);
 
  private:
-  enum class ControlState {
-    kInit,
-    kGoHome,
-    kStandby,
-    kInference,
-  };
+  using ControlState = ArmControlSession::Phase;
 
   std::string config_path_;
   std::string robot_ip_;
@@ -55,7 +52,11 @@ class FrankaPlugin : public Plugin {
   std::vector<double> kd_gains_;
   std::atomic<bool> stop_{false};
   std::atomic<ControlState> control_state_{ControlState::kInit};
-  std::mutex control_transition_mutex_;
+  ArmControlSession session_;
+  std::atomic<uint64_t> control_epoch_{0};
+  std::atomic<bool> trigger_requested_{false}, control_active_{false};
+  bool hold_current_start_ = false, guarded_commands_ = false, automatic_recovery_ = true;
+  std::array<double, 7> torque_limits_{{60,60,60,60,60,60,60}};
   std::array<double, 7> arm_home_;
 
   std::unique_ptr<MessageSystem> message_system_;
@@ -69,19 +70,45 @@ class FrankaPlugin : public Plugin {
   std::unique_ptr<franka::Gripper> gripper_;
   std::shared_ptr<RobotiqGripper> robotiq_gripper_;
 
-  bool publish_state(const franka::RobotState& robot_state);
+  bool publish_state(const franka::RobotState& robot_state, ControlState state, uint64_t epoch, uint64_t stamp, uint64_t tool_session);
   bool publish_control_state(ControlState state);
   void reset_control_session(const franka::RobotState& robot_state);
-  void enter_inference_from_control(const franka::RobotState& robot_state);
   static const char* control_state_name(ControlState state);
   void gripper_state_loop();
   void stop_gripper_worker();
   uint32_t state_sequence_{0};
 
+  struct Telemetry {
+    franka::RobotState robot;
+    ControlState phase = ControlState::kInit;
+    uint64_t epoch = 0, stamp = 0, tool_session = 0;
+  };
+  std::mutex telemetry_mutex_;
+  Telemetry telemetry_;
+  bool telemetry_valid_ = false;
+  std::thread telemetry_thread_;
+  std::atomic<bool> telemetry_stop_{false}, publish_failed_{false};
+  void telemetry_loop();
+  void capture_telemetry(const franka::RobotState&); // nonblocking on the FCI thread
+  void stop_telemetry();
+
+  bool require_wave_ = false;
+  ToolProfile tool_profile_;
+  std::unique_ptr<WaveInterlock> wave_interlock_;
+  std::unique_ptr<WavePayloadModel> wave_model_;
+  std::mutex wave_mutex_;
+  std::atomic<uint64_t> applied_tool_session_{0};
+  std::atomic<uint64_t> tool_valid_until_{0};
+  std::atomic<bool> tool_ready_{false}, reload_tool_{false};
+  void validate_empty_end_effector(const franka::RobotState&);
+  bool prepare_wave_load(franka::RobotState*);
+
   // Thread-safe target joint positions (from cartesian controller commands)
   mutable std::mutex target_mutex_;
   std::array<double, 7> q_target_{};
   std::atomic<bool> has_target_{false};
+  uint64_t target_epoch_ = 0;
+  uint64_t target_stamp_ = 0;
 
   // First-order IIR low-pass on the incoming command stream. Updated each
   // control cycle as: q_target_filtered = alpha * q_target + (1-alpha) *

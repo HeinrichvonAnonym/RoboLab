@@ -279,7 +279,12 @@ bool Framework::load_bringup(const std::string& bringup_yaml_path) {
     loaded->handle = handle;
     loaded->plugin = std::unique_ptr<Plugin, void (*)(Plugin*)>(raw, destroy_fn);
 
-    if (!loaded->plugin->initialize(cfg_path.string())) {
+    bool initialized = false;
+    try { initialized = loaded->plugin->initialize(cfg_path.string()); }
+    catch (const std::exception& error) {
+      std::cerr << "framework: initialize exception for '" << spec.name << "': " << error.what() << '\n';
+    }
+    if (!initialized) {
       std::cerr << "framework: initialize() failed for plugin '" << spec.name << "'\n";
       loaded->plugin.reset();
       dlclose(handle);
@@ -308,14 +313,26 @@ void Framework::run_until_signal() {
 
   for (auto& L : loaded_) {
     Plugin* p = L->plugin.get();
-    L->worker = std::thread([p]() { p->run(); });
+    L->worker = std::thread([this,p]() {
+      try { p->run(); }
+      catch (const std::exception& error) {
+        std::cerr << "framework: plugin run exception: " << error.what() << '\n';
+        failed_=true;
+      }
+      catch (...) { failed_=true; }
+      if (!stop_requested_.exchange(true)) {
+        failed_=true;
+        std::cerr << "framework: a plugin exited; stopping the pipeline\n";
+      }
+    });
   }
 
-  int sig = 0;
-  sigwait(&set, &sig);
-  (void)sig;
+  while (!stop_requested_) {
+    const timespec interval{0,100000000};
+    if (sigtimedwait(&set,nullptr,&interval)>0) break;
+  }
   stop_requested_ = true;
-  std::cout << "framework: shutdown signal received, stopping plugins...\n";
+  std::cout << "framework: stopping plugins...\n";
 
   // Phase 1: signal ALL plugins to stop before waiting on any of them.
   // This ensures no plugin is still actively publishing while another is
